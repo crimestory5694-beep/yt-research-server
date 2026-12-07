@@ -1456,20 +1456,29 @@ async def _gemini_health_check() -> dict:
     # Gemini itself was reachable and working, just not within this one
     # call's old 15s window. Give it the same 20s timeout _gemini_judge uses,
     # plus one retry, before reporting a failure.
+    # Retest #2 (second live audit) showed BOTH attempts of the old 2-try/20s
+    # loop timing out on this standalone health-check call, even though the
+    # real _gemini_judge calls in the same run succeeded — so bump this to
+    # match _gemini_judge's own resilience (3 attempts, short backoff between
+    # them) rather than just one extra identical retry.
     last_exc = None
-    for attempt in range(2):
+    res = None
+    for attempt in range(3):
         try:
             async with httpx.AsyncClient() as c:
                 res = await c.post(
                     f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
                     params={"key": GEMINI_API_KEY},
                     json=body,
-                    timeout=20,
+                    timeout=25,
                 )
             last_exc = None
-            break
+            if res.status_code not in (502, 503, 504):
+                break
         except Exception as e:
             last_exc = e
+        if attempt < 2:
+            await asyncio.sleep(0.75 * (attempt + 1))
     try:
         if last_exc is not None:
             raise last_exc
@@ -1537,7 +1546,66 @@ async def _groq_health_check() -> dict:
         return {"status": "❌ Call failed", "note": detail}
 
 
+async def _serper_health_check() -> dict:
+    """Serper/Tavily were only ever reported as 'Configured' based on the
+    key being set — never actually test-called — so a dead key, expired
+    trial, or exhausted credit balance looked identical to a healthy one in
+    research_api_status. Make one real, cheap search call to tell them
+    apart, same pattern as the Gemini/Groq health checks."""
+    if not SERPER_API_KEY:
+        return {"status": "➖ Not set", "note": "Optional — set SERPER_API_KEY"}
+    try:
+        async with httpx.AsyncClient() as c:
+            res = await c.post(
+                "https://google.serper.dev/search",
+                json={"q": "test", "num": 1},
+                headers={"X-API-KEY": SERPER_API_KEY, "Content-Type": "application/json"},
+                timeout=12,
+            )
+        if res.status_code == 200:
+            n = len(res.json().get("organic", []))
+            return {"status": "✅ Working", "note": f"Live-checked just now — returned {n} result(s) for a test query."}
+        if res.status_code in (401, 403):
+            return {"status": "❌ Invalid key", "note": f"Status {res.status_code} — key may be wrong or disabled. Detail: {res.text[:200]}"}
+        if res.status_code == 429:
+            return {"status": "🛑 RATE_LIMITED", "note": "Serper quota/rate limit hit — check remaining credits at serper.dev."}
+        return {"status": f"❌ Error {res.status_code}", "note": res.text[:200]}
+    except Exception as e:
+        detail = f"{type(e).__name__}: {e}" if str(e) else f"{type(e).__name__} (likely a timeout/connection issue reaching Serper)"
+        return {"status": "❌ Call failed", "note": detail}
+
+
+async def _tavily_health_check() -> dict:
+    """Same idea as _serper_health_check, for Tavily."""
+    if not TAVILY_API_KEY:
+        return {"status": "➖ Not set", "note": "Optional — set TAVILY_API_KEY"}
+    try:
+        async with httpx.AsyncClient() as c:
+            res = await c.post(
+                "https://api.tavily.com/search",
+                json={"api_key": TAVILY_API_KEY, "query": "test", "max_results": 1, "search_depth": "basic"},
+                timeout=15,
+            )
+        if res.status_code == 200:
+            n = len(res.json().get("results", []))
+            return {"status": "✅ Working", "note": f"Live-checked just now — returned {n} result(s) for a test query."}
+        if res.status_code in (401, 403):
+            return {"status": "❌ Invalid key", "note": f"Status {res.status_code} — key may be wrong, disabled, or trial expired. Detail: {res.text[:200]}"}
+        if res.status_code == 429:
+            return {"status": "🛑 RATE_LIMITED", "note": "Tavily quota/rate limit hit — check remaining credits at app.tavily.com."}
+        return {"status": f"❌ Error {res.status_code}", "note": res.text[:200]}
+    except Exception as e:
+        detail = f"{type(e).__name__}: {e}" if str(e) else f"{type(e).__name__} (likely a timeout/connection issue reaching Tavily)"
+        return {"status": "❌ Call failed", "note": detail}
+
+
 async def _h_research_api_status(_args: dict) -> dict:
+    # Run every live health check concurrently — sequentially these could add
+    # up to 4 * 20-25s worst case, which is exactly the kind of avoidable
+    # latency the earlier asyncio.gather fixes elsewhere in this file target.
+    serper_r, tavily_r, gemini_r, groq_r = await asyncio.gather(
+        _serper_health_check(), _tavily_health_check(), _gemini_health_check(), _groq_health_check()
+    )
     engines = {
         "wikipedia": {"status": "✅ Always on", "note": "Free API, no key needed. Rate-limited + cached.", "cache_size": len(_wiki_cache)},
         "duckduckgo": {"status": "✅ Always on" if HAS_BS4 else "⚠️ beautifulsoup4 not installed", "note": "HTML scrape, no key needed. May be blocked from some server IPs."},
@@ -1545,16 +1613,10 @@ async def _h_research_api_status(_args: dict) -> dict:
             "status": "✅ Configured" if (GOOGLE_API_KEY and GOOGLE_CX) else "➖ Not set",
             "note": "100 free queries/day" if (GOOGLE_API_KEY and GOOGLE_CX) else "Set GOOGLE_API_KEY + GOOGLE_CX for Google results",
         },
-        "serper": {
-            "status": "✅ Configured" if SERPER_API_KEY else "➖ Not set",
-            "note": "Google SERP via serper.dev" if SERPER_API_KEY else "Optional — set SERPER_API_KEY",
-        },
-        "tavily": {
-            "status": "✅ Configured" if TAVILY_API_KEY else "➖ Not set",
-            "note": "AI research search" if TAVILY_API_KEY else "Optional — set TAVILY_API_KEY",
-        },
-        "gemini": await _gemini_health_check(),
-        "groq": await _groq_health_check(),
+        "serper": serper_r,
+        "tavily": tavily_r,
+        "gemini": gemini_r,
+        "groq": groq_r,
     }
     gemini_rate_limited = "RATE_LIMITED" in engines["gemini"]["status"]
     groq_working = engines["groq"]["status"].startswith("✅")

@@ -44,7 +44,7 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.6-flash")
 # doesn't silently drop to the much weaker keyword heuristic every time
 # Gemini's free-tier quota runs out (which testing showed happens fast).
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 
 BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -549,28 +549,42 @@ async def _groq_judge(claim: str, source_title: str, source_content: str) -> dic
     if not source_content or not source_content.strip():
         return {"verdict": "IRRELEVANT", "reason": "No content could be retrieved from this source (empty page/snippet) — nothing to evaluate."}
     prompt = _build_judge_prompt(claim, source_title, source_content)
+    # Groq has retired free-tier model names more than once during
+    # development of this tool (llama-3.3-70b-versatile was deprecated
+    # 2026-08-16; its own suggested replacement qwen/qwen3.6-27b was then
+    # ALSO deprecated 2026-09-14) — try the configured model, then a couple
+    # of known-current production model names, before giving up, so the
+    # next Groq deprecation doesn't silently break this fallback again.
+    models_to_try = [GROQ_MODEL] + [m for m in ("openai/gpt-oss-120b", "llama-3.1-8b-instant") if m != GROQ_MODEL]
+    last_err = ""
     try:
         async with httpx.AsyncClient() as c:
-            res = await c.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-                json={
-                    "model": GROQ_MODEL,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0,
-                    "max_tokens": 300,
-                },
-                timeout=20,
-            )
-        if res.status_code == 429:
-            return {"verdict": "UNKNOWN", "reason": f"RATE_LIMITED: Groq free-tier quota exceeded too — rotate GROQ_API_KEY. Detail: {res.text[:300]}"}
-        if res.status_code != 200:
-            return {"verdict": "UNKNOWN", "reason": f"Groq API error: status={res.status_code} body={res.text[:300]}"}
-        data = res.json()
-        text = data.get("choices", [{}])[0].get("message", {}).get("content", "")
-        parsed = _parse_judge_response(text)
-        parsed["reason"] = "[via Groq fallback — Gemini was unavailable] " + parsed["reason"]
-        return parsed
+            for model in models_to_try:
+                res = await c.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                    json={
+                        "model": model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0,
+                        "max_tokens": 300,
+                    },
+                    timeout=20,
+                )
+                if res.status_code == 429:
+                    return {"verdict": "UNKNOWN", "reason": f"RATE_LIMITED: Groq free-tier quota exceeded too — rotate GROQ_API_KEY. Detail: {res.text[:300]}"}
+                if res.status_code == 404:
+                    # This model name is deprecated/unknown — try the next one.
+                    last_err = f"404 on model '{model}': {res.text[:200]}"
+                    continue
+                if res.status_code != 200:
+                    return {"verdict": "UNKNOWN", "reason": f"Groq API error: status={res.status_code} body={res.text[:300]}"}
+                data = res.json()
+                text = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+                parsed = _parse_judge_response(text)
+                parsed["reason"] = "[via Groq fallback — Gemini was unavailable] " + parsed["reason"]
+                return parsed
+        return {"verdict": "UNKNOWN", "reason": f"Groq API error: all model names tried were rejected (likely deprecated) — set GROQ_MODEL to a current model from console.groq.com/docs/models. Last: {last_err}"}
     except Exception as e:
         return {"verdict": "UNKNOWN", "reason": f"Groq call failed: {type(e).__name__}: {e}" if str(e) else f"Groq call failed: {type(e).__name__} (no further detail — likely a timeout)"}
 
@@ -1492,23 +1506,32 @@ async def _groq_health_check() -> dict:
             "status": "➖ Not set",
             "note": "Optional — set GROQ_API_KEY as a free fallback judge for verify_claims when Gemini's quota is exhausted",
         }
+    # Same deprecation-resilience as _groq_judge: try the configured model,
+    # then known-current fallbacks, so a Groq-side model retirement shows up
+    # here as still "Working (fallback-model)" instead of a false "not found".
+    models_to_try = [GROQ_MODEL] + [m for m in ("openai/gpt-oss-120b", "llama-3.1-8b-instant") if m != GROQ_MODEL]
+    last_404_detail = ""
     try:
         async with httpx.AsyncClient() as c:
-            res = await c.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-                json={"model": GROQ_MODEL, "messages": [{"role": "user", "content": "Reply with exactly one word: OK"}], "temperature": 0, "max_tokens": 10},
-                timeout=20,
-            )
-        if res.status_code == 200:
-            return {"status": f"✅ Working ({GROQ_MODEL})", "note": "Live-checked just now — key is good and quota has room."}
-        if res.status_code == 429:
-            return {"status": "🛑 RATE_LIMITED", "note": f"Free-tier quota exceeded on this key ({GROQ_MODEL}) — rotate to a different GROQ_API_KEY now."}
-        if res.status_code in (401, 403):
-            return {"status": "❌ Invalid key", "note": f"Status {res.status_code} — key may be wrong, disabled, or missing permissions. Detail: {res.text[:200]}"}
-        if res.status_code == 404:
-            return {"status": "⚠️ Model not found", "note": f"'{GROQ_MODEL}' returned 404 — check Groq's current model list and set GROQ_MODEL."}
-        return {"status": f"❌ Error {res.status_code}", "note": res.text[:200]}
+            for model in models_to_try:
+                res = await c.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                    json={"model": model, "messages": [{"role": "user", "content": "Reply with exactly one word: OK"}], "temperature": 0, "max_tokens": 10},
+                    timeout=20,
+                )
+                if res.status_code == 200:
+                    extra = "" if model == GROQ_MODEL else f" — NOTE: configured GROQ_MODEL '{GROQ_MODEL}' was rejected (404), auto-fell-back to this one. Update GROQ_MODEL to stop relying on the fallback."
+                    return {"status": f"✅ Working ({model})", "note": f"Live-checked just now — key is good and quota has room.{extra}"}
+                if res.status_code == 429:
+                    return {"status": "🛑 RATE_LIMITED", "note": f"Free-tier quota exceeded on this key ({model}) — rotate to a different GROQ_API_KEY now."}
+                if res.status_code in (401, 403):
+                    return {"status": "❌ Invalid key", "note": f"Status {res.status_code} — key may be wrong, disabled, or missing permissions. Detail: {res.text[:200]}"}
+                if res.status_code == 404:
+                    last_404_detail = res.text[:200]
+                    continue
+                return {"status": f"❌ Error {res.status_code}", "note": res.text[:200]}
+        return {"status": "⚠️ Model not found", "note": f"All tried models (including current ones) returned 404 — check console.groq.com/docs/models for the latest names and set GROQ_MODEL. Last detail: {last_404_detail}"}
     except Exception as e:
         detail = f"{type(e).__name__}: {e}" if str(e) else f"{type(e).__name__} (no further detail — likely a timeout/connection issue reaching Groq)"
         return {"status": "❌ Call failed", "note": detail}

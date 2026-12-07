@@ -21,7 +21,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-API_KEY = os.environ.get("YOUTUBE_API_KEY", "AIzaSyCiKq99ECwtFX98T7dpTNM0BiOIpLXxBLE")
+API_KEY = os.environ.get("YOUTUBE_API_KEY", "")
 YT_BASE = "https://www.googleapis.com/youtube/v3"
 PROXY_URL = os.environ.get("PROXY_URL", "")
 WEBSHARE_USER = os.environ.get("WEBSHARE_USER", "")
@@ -152,11 +152,35 @@ TOOLS.extend(RESEARCH_TOOLS)
 
 # ─── YOUTUBE API HELPERS ─────────────────────────────────────────────────────
 
+class YouTubeAPIError(Exception):
+    """Raised with a message that never contains the API key, so it's safe
+    to echo back to an MCP client (ChatGPT/Claude) or log."""
+    def __init__(self, message: str, quota_exceeded: bool = False):
+        super().__init__(message)
+        self.quota_exceeded = quota_exceeded
+
 async def yt_get(endpoint: str, params: dict) -> dict:
     params["key"] = API_KEY
     async with httpx.AsyncClient(timeout=30) as client:
         r = await client.get(f"{YT_BASE}/{endpoint}", params=params)
-        r.raise_for_status()
+        if r.status_code >= 400:
+            reason = ""
+            try:
+                err_body = r.json().get("error", {})
+                errors_list = err_body.get("errors", [])
+                reason = errors_list[0].get("reason", "") if errors_list else ""
+                detail = err_body.get("message", "")
+            except Exception:
+                detail = r.text[:200]
+            if r.status_code in (403, 429) and reason in ("quotaExceeded", "rateLimitExceeded", "userRateLimitExceeded"):
+                raise YouTubeAPIError(
+                    f"YouTube Data API quota/rate limit hit ({reason}). "
+                    "This is NOT a code bug — the daily 10,000-unit quota for this API key is used up "
+                    "(resets ~midnight Pacific Time), or too many requests hit at once. "
+                    "Fix: wait for quota reset, or set a different YOUTUBE_API_KEY, or request a quota increase in Google Cloud Console.",
+                    quota_exceeded=True
+                )
+            raise YouTubeAPIError(f"YouTube Data API error {r.status_code}" + (f": {reason or detail}" if (reason or detail) else ""))
         return r.json()
 
 def calc_momentum_band(relative_pace: float) -> str:
@@ -428,6 +452,8 @@ async def tool_keyword_research(keyword: str, max_suggestions: int = 8) -> dict:
     # Step 2: Competition count + top views for main keyword
     competition_count = 0
     top_views = []
+    data_unavailable = False
+    unavailable_reason = None
     try:
         search_data = await yt_get("search", {
             "part": "snippet",
@@ -444,10 +470,33 @@ async def tool_keyword_research(keyword: str, max_suggestions: int = 8) -> dict:
             views_list = [int(v["statistics"].get("viewCount", 0)) for v in vids.get("items", [])]
             views_list.sort(reverse=True)
             top_views = views_list[:3]
-    except Exception:
-        pass
+    except Exception as e:
+        # IMPORTANT: a failed API call must never be reported as "0 competition" /
+        # "0 views" — that reads as a real, favorable result when it's actually
+        # missing data. Surface it as unavailable instead.
+        data_unavailable = True
+        unavailable_reason = str(e)
 
-    # Step 3: Score calculation
+    # Step 3: Score calculation — skipped entirely if the API call failed,
+    # since a fabricated score from missing data is worse than no score.
+    if data_unavailable:
+        return {
+            "keyword": keyword,
+            "autocomplete_suggestions": suggestions,
+            "competition": {"total_videos": None, "level": "UNAVAILABLE"},
+            "demand": {"top_3_video_views": [], "avg_top_views": None, "level": "UNAVAILABLE"},
+            "keyword_score": None,
+            "grade": "UNAVAILABLE",
+            "data_unavailable": True,
+            "reason": unavailable_reason,
+            "interpretation": (
+                "Competition/demand data could NOT be retrieved from the YouTube API "
+                "(see 'reason'). Do NOT treat this as a low-competition or low-demand "
+                "result — it means the data is missing, not that the keyword is easy. "
+                "Only autocomplete_suggestions above is reliable right now."
+            )
+        }
+
     avg_top_views = sum(top_views) / len(top_views) if top_views else 0
     if avg_top_views >= 1_000_000:
         demand = "HIGH"
@@ -490,6 +539,7 @@ async def tool_keyword_research(keyword: str, max_suggestions: int = 8) -> dict:
         "demand": {"top_3_video_views": top_views, "avg_top_views": int(avg_top_views), "level": demand},
         "keyword_score": total_score,
         "grade": grade,
+        "data_unavailable": False,
         "interpretation": f"Demand: {demand} | Competition: {competition} | Score: {total_score}/80"
     }
 

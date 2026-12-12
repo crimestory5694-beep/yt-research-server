@@ -2,6 +2,7 @@ import asyncio
 import json
 import httpx
 import os
+import re
 from datetime import datetime, timezone, timedelta
 from typing import Any
 from statistics import median
@@ -11,6 +12,56 @@ from fastapi.responses import StreamingResponse, JSONResponse
 import uuid
 
 from research import RESEARCH_TOOLS, RESEARCH_TOOL_NAMES, handle_research_tool
+
+# ─── DEV-09: tolerant duration parsing (MT-05) ───────────────────────────────
+# YouTube's contentDetails.duration is ISO 8601 (e.g. "PT1H2M3S", "PT45S").
+# A handful of records (an in-progress livestream, a members-only or
+# region-restricted video the API still lists in a playlist, a deleted video
+# still referenced by a playlist item) come back with contentDetails missing
+# `duration` entirely, or with a value regex doesn't expect. The old code did
+# v["contentDetails"]["duration"] directly — one such record raised a
+# KeyError and crashed the ENTIRE channel-videos call (a "catalogue duration
+# error" taking down every other, perfectly valid video with it). This
+# parser never raises: it returns (seconds_or_None, raw_value, warning_or_None).
+_ISO8601_DURATION_RE = re.compile(
+    r"^P(?:(?P<days>\d+)D)?T?(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>\d+(?:\.\d+)?)S)?$"
+)
+
+
+def parse_duration_seconds(raw):
+    """Returns (seconds: int|None, raw_value, warning: str|None).
+
+    - Valid ISO 8601 (PT1H2M3S, PT45S, P0D, ...) -> (int_seconds, raw, None)
+    - A bare numeric string/number, if the caller already knows this field is
+      documented as plain seconds -> handled by parse_duration_seconds_numeric
+    - None / empty / malformed / negative -> (None, raw, "<TYPED_WARNING>")
+      — NEVER coerced to 0 (a 0 looks like a real zero-length video)."""
+    if raw is None:
+        return None, raw, "DURATION_MISSING"
+    if not isinstance(raw, str) or not raw.strip():
+        return None, raw, "DURATION_EMPTY_OR_NOT_STRING"
+    m = _ISO8601_DURATION_RE.match(raw.strip())
+    if not m:
+        return None, raw, "DURATION_UNRECOGNIZED_FORMAT"
+    parts = m.groupdict()
+    if not any(parts.values()):
+        # Matched the regex (e.g. bare "P" or "PT") but carries no components.
+        return None, raw, "DURATION_UNRECOGNIZED_FORMAT"
+    days = int(parts["days"] or 0)
+    hours = int(parts["hours"] or 0)
+    minutes = int(parts["minutes"] or 0)
+    seconds = float(parts["seconds"] or 0)
+    total = days * 86400 + hours * 3600 + minutes * 60 + seconds
+    if total < 0:
+        return None, raw, "DURATION_NEGATIVE"
+    return int(total), raw, None
+
+
+def safe_video_duration(content_details: dict):
+    """content_details may legitimately lack 'duration' entirely (QA-27).
+    Never raises."""
+    raw = (content_details or {}).get("duration")
+    return parse_duration_seconds(raw)
 
 app = FastAPI(title="YouTube + Research MCP Server")
 
@@ -238,18 +289,28 @@ async def tool_get_channel_videos(channel_id: str, sort_by: str = "newest", max_
         "maxResults": first_page_size
     })
     video_ids = [i["contentDetails"]["videoId"] for i in pl.get("items", [])]
+    pagination_incomplete = False
+    failed_page_token = None
 
-    # Second page if needed
+    # Second page if needed (QA-31: dedup overlapping IDs across pages, and a
+    # failed page must not crash the call or silently under-report coverage —
+    # it is marked explicitly and the cursor is kept for recovery).
     next_token = pl.get("nextPageToken")
     if next_token and max_results > 50:
         second_page_size = min(max_results - 50, 50)
-        pl2 = await yt_get("playlistItems", {
-            "part": "contentDetails,snippet",
-            "playlistId": uploads_id,
-            "maxResults": second_page_size,
-            "pageToken": next_token
-        })
-        video_ids += [i["contentDetails"]["videoId"] for i in pl2.get("items", [])]
+        try:
+            pl2 = await yt_get("playlistItems", {
+                "part": "contentDetails,snippet",
+                "playlistId": uploads_id,
+                "maxResults": second_page_size,
+                "pageToken": next_token
+            })
+            video_ids += [i["contentDetails"]["videoId"] for i in pl2.get("items", [])]
+        except Exception:
+            pagination_incomplete = True
+            failed_page_token = next_token
+
+    video_ids = list(dict.fromkeys(video_ids))  # dedupe, keep order
 
     if not video_ids:
         return {"videos": [], "channel_avg_views": channel_avg, "subscribers": subscribers, "channel_title": channel_title}
@@ -263,29 +324,53 @@ async def tool_get_channel_videos(channel_id: str, sort_by: str = "newest", max_
 
     now = datetime.now(timezone.utc)
     results = []
+    skipped_records = []  # DEV-10: isolate bad records instead of crashing the whole catalogue
     for v in all_vid_items:
-        pub = datetime.fromisoformat(v["snippet"]["publishedAt"].replace("Z", "+00:00"))
-        hours_old = max((now - pub).total_seconds() / 3600, 1)
-        days_old = max(hours_old / 24, 0.1)
-        views = int(v["statistics"].get("viewCount", 0))
-        likes = int(v["statistics"].get("likeCount", 0))
-        comment_count = int(v["statistics"].get("commentCount", 0))
-        results.append({
-            "video_id": v["id"],
-            "title": v["snippet"]["title"],
-            "published_at": v["snippet"]["publishedAt"],
-            "days_old": int(days_old),
-            "views": views,
-            "likes": likes,
-            "comment_count": comment_count,
-            "vhsp": round(views / hours_old, 1),
-            "daily_views": int(views / days_old),
-            "outlier_score": round(views / channel_avg, 2) if channel_avg > 0 else 0,
-            "duration": v["contentDetails"]["duration"],
-            "within_28_days": int(days_old) <= 28,
-            "thumbnail_url": get_thumbnail(v["snippet"], v["id"]),
-            "video_url": f"https://www.youtube.com/watch?v={v['id']}"
-        })
+        # One malformed record (a live-in-progress stream, a region/members
+        # restricted video still listed in a playlist, a deleted video) used
+        # to KeyError here and take down the ENTIRE channel's video list with
+        # it — exactly the "catalogue duration error" this fixes (DEV-09/10).
+        try:
+            vid_id = v.get("id", "UNKNOWN")
+            snippet = v.get("snippet") or {}
+            stats = v.get("statistics") or {}
+            content_details = v.get("contentDetails") or {}
+            published_raw = snippet.get("publishedAt")
+            if not published_raw:
+                skipped_records.append({"video_id": vid_id, "reason": "MISSING_PUBLISHED_AT"})
+                continue
+            pub = datetime.fromisoformat(published_raw.replace("Z", "+00:00"))
+            hours_old = max((now - pub).total_seconds() / 3600, 1)
+            days_old = max(hours_old / 24, 0.1)
+            views = int(stats.get("viewCount", 0))
+            likes = int(stats.get("likeCount", 0))
+            comment_count = int(stats.get("commentCount", 0))
+            duration_seconds, duration_raw, duration_warning = safe_video_duration(content_details)
+            results.append({
+                "video_id": vid_id,
+                "title": snippet.get("title", ""),
+                "published_at": published_raw,
+                "days_old": int(days_old),
+                "views": views,
+                "likes": likes,
+                "comment_count": comment_count,
+                "vhsp": round(views / hours_old, 1),
+                "daily_views": int(views / days_old),
+                "outlier_score": round(views / channel_avg, 2) if channel_avg > 0 else 0,
+                # Raw ISO 8601 string preserved exactly as YouTube returned it
+                # (never dropped/zeroed), plus a parsed seconds value that is
+                # null — not 0 — when it could not be parsed.
+                "duration": duration_raw,
+                "duration_seconds": duration_seconds,
+                "duration_warning": duration_warning,
+                "within_28_days": int(days_old) <= 28,
+                "thumbnail_url": get_thumbnail(snippet, vid_id),
+                "video_url": f"https://www.youtube.com/watch?v={vid_id}"
+            })
+        except Exception as e:
+            # Never let one bad record take the rest of the channel down with it.
+            skipped_records.append({"video_id": v.get("id", "UNKNOWN"), "reason": f"PARSE_ERROR: {type(e).__name__}: {e}"})
+            continue
 
     if sort_by == "popular":
         results.sort(key=lambda x: x["views"], reverse=True)
@@ -311,7 +396,13 @@ async def tool_get_channel_videos(channel_id: str, sort_by: str = "newest", max_
         "channel_avg_views": channel_avg,
         "baseline_pace": int(baseline_pace),
         "baseline_note": "Median daily views of last 10 videos",
-        "total_fetched": len(results),
+        "total_fetched": len(all_vid_items),
+        "returned_count": len(results),
+        "skipped_count": len(skipped_records),
+        "skipped_records": skipped_records,
+        "pagination_incomplete": pagination_incomplete,
+        "failed_page_token": failed_page_token,
+        "coverage_status": "complete" if not (skipped_records or pagination_incomplete) else "partial",
         "videos": results
     }
 
@@ -408,6 +499,7 @@ async def tool_get_video_details(video_id: str) -> dict:
     hours_old = max((now - pub).total_seconds() / 3600, 1)
     views = int(v["statistics"].get("viewCount", 0))
     tags = v["snippet"].get("tags", [])
+    duration_seconds, duration_raw, duration_warning = safe_video_duration(v.get("contentDetails"))
     return {
         "video_id": video_id,
         "title": v["snippet"]["title"],
@@ -417,7 +509,9 @@ async def tool_get_video_details(video_id: str) -> dict:
         "views": views,
         "likes": int(v["statistics"].get("likeCount", 0)),
         "comments": int(v["statistics"].get("commentCount", 0)),
-        "duration": v["contentDetails"]["duration"],
+        "duration": duration_raw,
+        "duration_seconds": duration_seconds,
+        "duration_warning": duration_warning,
         "vhsp": round(views / hours_old, 1),
         "hours_old": int(hours_old),
         "tags": tags,
@@ -747,7 +841,49 @@ async def tool_generate_titles(topic: str, niche: str = "documentary", max_title
         "tip": "Grade A titles use patterns proven to get clicks in your niche. Combine the best title with a matching thumbnail for maximum CTR."
     }
 
+# ─── DEV-07/DEV-08: structured transcript errors (MT-04) ────────────────────
+# A single bare "except: pass" per provider used to throw away exactly the
+# information needed to diagnose a 403 (status code, provider, reason) and
+# made every failure look identical to the client. This classifies each
+# provider's failure into one of a small set of STABLE outcome codes, and
+# never retries a PERMANENT classification (FORBIDDEN / NO_CAPTIONS) against
+# the same provider — only a genuinely different, permitted provider is
+# tried next, and only for this one video.
+TRANSCRIPT_OUTCOMES = ("FORBIDDEN", "NO_CAPTIONS", "RESTRICTED", "RATE_LIMITED", "TRANSIENT_ERROR", "UNKNOWN_ERROR")
+
+
+def _classify_http_transcript_failure(status_code: int, body_text: str = "") -> str:
+    """Sanitized classification — never includes the request URL/key."""
+    if status_code in (401, 403):
+        return "FORBIDDEN"
+    if status_code == 404:
+        return "NO_CAPTIONS"
+    if status_code == 429:
+        return "RATE_LIMITED"
+    if status_code in (500, 502, 503, 504):
+        return "TRANSIENT_ERROR"
+    return "UNKNOWN_ERROR"
+
+
+def _classify_library_exception(exc: Exception) -> str:
+    name = type(exc).__name__
+    # youtube_transcript_api's own exception names (library versions differ
+    # on exact message text, so classify by exception class name, same
+    # approach the dashboard repo's transcript.py already uses).
+    if name in ("RequestBlocked", "IpBlocked", "YouTubeRequestFailed"):
+        return "FORBIDDEN"
+    if name in ("TranscriptsDisabled", "NoTranscriptFound", "VideoUnavailable", "AgeRestricted"):
+        return "NO_CAPTIONS"
+    if name in ("TooManyRequests",):
+        return "RATE_LIMITED"
+    if name in ("CouldNotRetrieveTranscript",):
+        return "RESTRICTED"
+    return "UNKNOWN_ERROR"
+
+
 async def tool_get_video_transcript(video_id: str, language: str = "en") -> dict:
+    attempts = []  # sanitized trace: provider, outcome, http_status — never keys/secrets
+
     # METHOD 1: TranscriptAPI.com — free 100 credits/month, no proxy needed
     if TRANSCRIPT_API_KEY:
         try:
@@ -759,7 +895,6 @@ async def tool_get_video_transcript(video_id: str, language: str = "en") -> dict
                 )
                 if r.status_code == 200:
                     data = r.json()
-                    # Extract transcript text from response
                     segments = data.get("segments", data.get("transcript", []))
                     if isinstance(segments, list) and len(segments) > 0:
                         texts = []
@@ -772,23 +907,33 @@ async def tool_get_video_transcript(video_id: str, language: str = "en") -> dict
                         if len(full_text) > 50:
                             return {
                                 "video_id": video_id,
+                                "status": "FULL",
                                 "language": language,
+                                "track": {"generated": None, "translated_from": None},
                                 "total_segments": len(segments),
                                 "full_transcript": full_text,
                                 "source": "transcriptapi.com",
-                                "proxy_used": False
+                                "proxy_used": False,
+                                "attempts": attempts,
                             }
-                    # If response is plain text content
+                        attempts.append({"provider": "transcriptapi.com", "http_status": 200, "outcome": "RESTRICTED", "note": "Response had no usable text (<=50 chars) — treating as partial/unusable, not a transcript."})
                     elif isinstance(data, dict) and data.get("content"):
                         return {
                             "video_id": video_id,
+                            "status": "FULL",
                             "language": language,
+                            "track": {"generated": None, "translated_from": None},
                             "full_transcript": data["content"],
                             "source": "transcriptapi.com",
-                            "proxy_used": False
+                            "proxy_used": False,
+                            "attempts": attempts,
                         }
-        except Exception:
-            pass  # Fall through to Method 2
+                    else:
+                        attempts.append({"provider": "transcriptapi.com", "http_status": 200, "outcome": "NO_CAPTIONS"})
+                else:
+                    attempts.append({"provider": "transcriptapi.com", "http_status": r.status_code, "outcome": _classify_http_transcript_failure(r.status_code)})
+        except Exception as e:
+            attempts.append({"provider": "transcriptapi.com", "http_status": None, "outcome": "TRANSIENT_ERROR", "exception": type(e).__name__})
 
     # METHOD 2: Supadata.ai — free 100 credits/month, no proxy needed
     if SUPADATA_API_KEY:
@@ -809,14 +954,20 @@ async def tool_get_video_transcript(video_id: str, language: str = "en") -> dict
                     if content and len(content) > 50:
                         return {
                             "video_id": video_id,
+                            "status": "FULL",
                             "language": data.get("lang", language),
+                            "track": {"generated": None, "translated_from": None},
                             "full_transcript": content,
                             "available_languages": data.get("availableLangs", []),
                             "source": "supadata.ai",
-                            "proxy_used": False
+                            "proxy_used": False,
+                            "attempts": attempts,
                         }
-        except Exception:
-            pass  # Fall through to Method 3
+                    attempts.append({"provider": "supadata.ai", "http_status": 200, "outcome": "NO_CAPTIONS"})
+                else:
+                    attempts.append({"provider": "supadata.ai", "http_status": r.status_code, "outcome": _classify_http_transcript_failure(r.status_code)})
+        except Exception as e:
+            attempts.append({"provider": "supadata.ai", "http_status": None, "outcome": "TRANSIENT_ERROR", "exception": type(e).__name__})
 
     # METHOD 3: youtube-transcript-api library with optional proxy
     try:
@@ -824,23 +975,15 @@ async def tool_get_video_transcript(video_id: str, language: str = "en") -> dict
         from youtube_transcript_api.proxies import WebshareProxyConfig, GenericProxyConfig
 
         if WEBSHARE_USER and WEBSHARE_PASS:
-            proxy_config = WebshareProxyConfig(
-                proxy_username=WEBSHARE_USER,
-                proxy_password=WEBSHARE_PASS,
-            )
+            proxy_config = WebshareProxyConfig(proxy_username=WEBSHARE_USER, proxy_password=WEBSHARE_PASS)
             api = YouTubeTranscriptApi(proxy_config=proxy_config)
         elif PROXY_URL:
-            proxy_config = GenericProxyConfig(
-                http_url=PROXY_URL,
-                https_url=PROXY_URL,
-            )
+            proxy_config = GenericProxyConfig(http_url=PROXY_URL, https_url=PROXY_URL)
             api = YouTubeTranscriptApi(proxy_config=proxy_config)
         else:
             api = YouTubeTranscriptApi()
 
-        transcript = await asyncio.to_thread(
-            api.fetch, video_id, languages=[language, "en"]
-        )
+        transcript = await asyncio.to_thread(api.fetch, video_id, languages=[language, "en"])
         segments = []
         for snippet in transcript:
             text = snippet.text if hasattr(snippet, 'text') else snippet.get('text', '')
@@ -848,17 +991,49 @@ async def tool_get_video_transcript(video_id: str, language: str = "en") -> dict
             duration = snippet.duration if hasattr(snippet, 'duration') else snippet.get('duration', 0)
             segments.append({"text": text, "start": round(start, 1), "duration": round(duration, 1)})
         full_text = " ".join([s["text"] for s in segments])
+        is_generated = getattr(transcript, "is_generated", None)
+        track_language = getattr(transcript, "language_code", language)
         return {
             "video_id": video_id,
-            "language": language,
+            "status": "FULL",
+            "language": track_language,
+            "track": {"generated": is_generated, "translated_from": None},
             "total_segments": len(segments),
             "full_transcript": full_text,
             "segments": segments[:200],
             "source": "youtube-transcript-api",
-            "proxy_used": "webshare" if (WEBSHARE_USER and WEBSHARE_PASS) else bool(PROXY_URL)
+            "proxy_used": "webshare" if (WEBSHARE_USER and WEBSHARE_PASS) else bool(PROXY_URL),
+            "attempts": attempts,
         }
     except Exception as e:
-        return {"video_id": video_id, "error": f"Transcript unavailable: {str(e)}", "source": "all methods failed"}
+        outcome = _classify_library_exception(e)
+        attempts.append({"provider": "youtube-transcript-api", "http_status": None, "outcome": outcome, "exception": type(e).__name__})
+
+    # Every provider failed — return a STRUCTURED failure, not a vague string.
+    # The final/most-informative outcome wins; FORBIDDEN/NO_CAPTIONS are
+    # treated as permanent for THIS request (no further retry against the
+    # provider that returned them — a caller retrying later, e.g. after
+    # fixing an IP/proxy issue, is a new request, not a retry loop here).
+    final_outcome = next((a["outcome"] for a in reversed(attempts) if a["outcome"] != "UNKNOWN_ERROR"), (attempts[-1]["outcome"] if attempts else "UNKNOWN_ERROR"))
+    outcome_messages = {
+        "FORBIDDEN": "Every configured provider refused this request (401/403 or an IP/request block). "
+                     "This is commonly YouTube blocking datacenter/cloud IPs — not a code bug. "
+                     "No automatic retry was made against the provider that returned this.",
+        "NO_CAPTIONS": "No provider found captions/a transcript for this video. The video may genuinely have none.",
+        "RESTRICTED": "A provider responded but could not return usable transcript content for this video.",
+        "RATE_LIMITED": "A provider's rate limit was hit. Retrying immediately will likely fail again.",
+        "TRANSIENT_ERROR": "A provider had a transient failure (timeout/5xx). Retrying later may succeed.",
+        "UNKNOWN_ERROR": "No provider configured, or all failed for an unclassified reason.",
+    }
+    return {
+        "video_id": video_id,
+        "status": "ERROR",
+        "outcome": final_outcome,
+        "error": outcome_messages.get(final_outcome, "Transcript unavailable."),
+        "attempts": attempts,
+        "providers_tried": [a["provider"] for a in attempts],
+        "source": "all methods failed",
+    }
 
 async def call_tool(name: str, arguments: dict) -> Any:
     if name == "get_channel_stats":

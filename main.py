@@ -72,13 +72,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-API_KEY = os.environ.get("YOUTUBE_API_KEY", "")
+from key_pool import YOUTUBE_KEYS, TRANSCRIPT_API_KEYS, SUPADATA_KEYS, all_pools
+
+# NOTE: YOUTUBE_API_KEY / TRANSCRIPT_API_KEY / SUPADATA_API_KEY now each accept
+# a COMMA-SEPARATED LIST of keys (e.g. "key1,key2,key3") — the pool rotates to
+# the next live key automatically when one hits quota/rate limit. A single
+# key still works exactly as before (a 1-item list).
 YT_BASE = "https://www.googleapis.com/youtube/v3"
 PROXY_URL = os.environ.get("PROXY_URL", "")
 WEBSHARE_USER = os.environ.get("WEBSHARE_USER", "")
 WEBSHARE_PASS = os.environ.get("WEBSHARE_PASS", "")
-TRANSCRIPT_API_KEY = os.environ.get("TRANSCRIPT_API_KEY", "")  # TranscriptAPI.com — 100 free/month
-SUPADATA_API_KEY = os.environ.get("SUPADATA_API_KEY", "")      # Supadata.ai — 100 free/month
 
 # ─── MCP TOOL DEFINITIONS ────────────────────────────────────────────────────
 
@@ -211,28 +214,44 @@ class YouTubeAPIError(Exception):
         self.quota_exceeded = quota_exceeded
 
 async def yt_get(endpoint: str, params: dict) -> dict:
-    params["key"] = API_KEY
-    async with httpx.AsyncClient(timeout=30) as client:
-        r = await client.get(f"{YT_BASE}/{endpoint}", params=params)
-        if r.status_code >= 400:
-            reason = ""
-            try:
-                err_body = r.json().get("error", {})
-                errors_list = err_body.get("errors", [])
-                reason = errors_list[0].get("reason", "") if errors_list else ""
-                detail = err_body.get("message", "")
-            except Exception:
-                detail = r.text[:200]
-            if r.status_code in (403, 429) and reason in ("quotaExceeded", "rateLimitExceeded", "userRateLimitExceeded"):
-                raise YouTubeAPIError(
-                    f"YouTube Data API quota/rate limit hit ({reason}). "
-                    "This is NOT a code bug — the daily 10,000-unit quota for this API key is used up "
-                    "(resets ~midnight Pacific Time), or too many requests hit at once. "
-                    "Fix: wait for quota reset, or set a different YOUTUBE_API_KEY, or request a quota increase in Google Cloud Console.",
-                    quota_exceeded=True
-                )
-            raise YouTubeAPIError(f"YouTube Data API error {r.status_code}" + (f": {reason or detail}" if (reason or detail) else ""))
-        return r.json()
+    """Rotates across every configured YOUTUBE_API_KEY (comma-separated) when
+    one reports quotaExceeded/rateLimitExceeded, instead of failing the whole
+    request the moment the first key's daily 10,000-unit quota is used up."""
+    keys_to_try = YOUTUBE_KEYS.all_for_retry()
+    if not keys_to_try:
+        raise YouTubeAPIError("No YOUTUBE_API_KEY configured on the server.")
+
+    last_error = None
+    for key in keys_to_try:
+        call_params = dict(params)
+        call_params["key"] = key
+        async with httpx.AsyncClient(timeout=30) as client:
+            r = await client.get(f"{YT_BASE}/{endpoint}", params=call_params)
+            if r.status_code >= 400:
+                reason = ""
+                detail = ""
+                try:
+                    err_body = r.json().get("error", {})
+                    errors_list = err_body.get("errors", [])
+                    reason = errors_list[0].get("reason", "") if errors_list else ""
+                    detail = err_body.get("message", "")
+                except Exception:
+                    detail = r.text[:200]
+                if r.status_code in (403, 429) and reason in ("quotaExceeded", "rateLimitExceeded", "userRateLimitExceeded"):
+                    YOUTUBE_KEYS.mark_exhausted(key)
+                    last_error = YouTubeAPIError(
+                        f"YouTube Data API quota/rate limit hit ({reason}) on one of {YOUTUBE_KEYS.count()} configured key(s). "
+                        "This is NOT a code bug — the daily 10,000-unit quota for that key is used up "
+                        "(resets ~midnight Pacific Time), or too many requests hit at once. "
+                        "Fix: wait for quota reset, add more comma-separated keys to YOUTUBE_API_KEY, "
+                        "or request a quota increase in Google Cloud Console.",
+                        quota_exceeded=True
+                    )
+                    continue  # try the next key in the pool
+                raise YouTubeAPIError(f"YouTube Data API error {r.status_code}" + (f": {reason or detail}" if (reason or detail) else ""))
+            return r.json()
+    # Every configured key was exhausted.
+    raise last_error
 
 def calc_momentum_band(relative_pace: float) -> str:
     if relative_pace >= 3.0:
@@ -457,6 +476,9 @@ async def tool_search_youtube(query: str, published_after_days: int = 28, max_re
         pub = datetime.fromisoformat(item["snippet"]["publishedAt"].replace("Z", "+00:00"))
         hours_old = max((now - pub).total_seconds() / 3600, 1)
         views = int(stats.get("viewCount", 0))
+        duration_seconds, duration_raw, duration_warning = safe_video_duration(
+            stats_map.get(vid_id, {}).get("contentDetails")
+        )
         output.append({
             "video_id": vid_id,
             "title": item["snippet"]["title"],
@@ -467,7 +489,9 @@ async def tool_search_youtube(query: str, published_after_days: int = 28, max_re
             "vhsp": round(views / hours_old, 1),
             "likes": int(stats.get("likeCount", 0)),
             "comment_count": int(stats.get("commentCount", 0)),
-            "duration": stats_map.get(vid_id, {}).get("contentDetails", {}).get("duration", ""),
+            "duration": duration_raw,
+            "duration_seconds": duration_seconds,
+            "duration_warning": duration_warning,
             "thumbnail_url": get_thumbnail(item["snippet"], vid_id),
             "video_url": f"https://www.youtube.com/watch?v={vid_id}"
         })
@@ -720,7 +744,63 @@ async def tool_generate_titles(topic: str, niche: str = "documentary", max_title
     }
     is_person_subject = not any(w in _GENERIC_TOPIC_WORDS for w in topic.lower().split())
 
-    if is_person_subject:
+    # BUG FIX (found via live smoke test 2026-12-13): the person/phrase check
+    # above only looks for generic CATEGORY nouns ("stories", "tips") — it
+    # never caught a scenario/action phrase like "surviving a blizzard alone"
+    # for a "wilderness horror" niche, which has no generic-topic word in it
+    # and so was wrongly treated as a crime subject's NAME, producing
+    # grammar-broken crime-documentary titles ("Why surviving a blizzard
+    # alone Was Impossible to Catch"). The niche itself is a much stronger,
+    # already-supplied signal than guessing from the topic string — use it
+    # first, and keep the old topic-shape heuristic only for a niche this
+    # doesn't recognize.
+    niche_lower = niche.lower()
+
+    def _niche_category(n: str) -> str:
+        if any(w in n for w in ("wilderness", "survival", "horror", "outdoor", "disaster", "apocalyp")):
+            return "survival_horror"
+        if any(w in n for w in ("crime", "criminal", "cartel", "heist", "mafia", "fraud")):
+            return "crime"
+        if any(w in n for w in ("business", "finance", "money", "invest", "entrepreneur", "acqui")):
+            return "business"
+        if any(w in n for w in ("psychology", "behavioral", "behavioural", "mental", "emotion", "parent", "toddler", "baby")):
+            return "psychology"
+        return "unspecified"
+
+    niche_category = _niche_category(niche_lower)
+
+    if niche_category == "survival_horror":
+        formulas = [
+            {"type": "stakes", "template": f"{topic.capitalize()}: What It Really Takes to Survive", "score": 77},
+            {"type": "stakes", "template": f"Could You Survive {topic}?", "score": 75},
+            {"type": "fear", "template": f"The Terrifying Truth About {topic}", "score": 78},
+            {"type": "fear", "template": f"{topic.capitalize()} — The Night Everything Went Wrong", "score": 74},
+            {"type": "mystery", "template": f"Why {topic} Is More Dangerous Than You Think", "score": 73},
+            {"type": "survival_tips", "template": f"How to Survive {topic}", "score": 70},
+            {"type": "emotional", "template": f"{topic.capitalize()}: The Story That Will Keep You Up at Night", "score": 76},
+            {"type": "shocking_fact", "template": f"What Really Happens When You Try {topic}", "score": 72},
+            {"type": "emotional", "template": f"The Darkest Truth About {topic}", "score": 75},
+        ]
+    elif niche_category == "business":
+        formulas = [
+            {"type": "shocking_fact", "template": f"The Truth About {topic} Nobody Talks About", "score": 75},
+            {"type": "mystery", "template": f"Why {topic} Actually Works (Or Doesn't)", "score": 76},
+            {"type": "superlative", "template": f"The Best {topic} You've Never Heard Of", "score": 72},
+            {"type": "number", "template": f"5 Things About {topic} Nobody Tells You", "score": 71},
+            {"type": "role_reveal", "template": f"{topic}, Explained", "score": 65},
+            {"type": "emotional", "template": f"The Hidden Truth Behind {topic}", "score": 75},
+            {"type": "shocking_fact", "template": f"How {topic} Actually Makes Money", "score": 74},
+        ]
+    elif niche_category == "psychology":
+        formulas = [
+            {"type": "shocking_fact", "template": f"The Truth About {topic} Nobody Talks About", "score": 75},
+            {"type": "mystery", "template": f"Why {topic} Happens (The Real Reason)", "score": 76},
+            {"type": "role_reveal", "template": f"{topic}, Explained", "score": 67},
+            {"type": "emotional", "template": f"The Hidden Truth Behind {topic}", "score": 75},
+            {"type": "shocking_fact", "template": f"What {topic} Really Means", "score": 73},
+            {"type": "number", "template": f"5 Signs of {topic} Most People Miss", "score": 71},
+        ]
+    elif niche_category == "crime" or (niche_category == "unspecified" and is_person_subject):
         formulas = [
             # FORMULA 1: Name + Shocking Fact
             {"type": "shocking_fact", "template": f"{topic} — The Story No One Tells You", "score": 75},
@@ -849,11 +929,13 @@ async def tool_generate_titles(topic: str, niche: str = "documentary", max_title
 # never retries a PERMANENT classification (FORBIDDEN / NO_CAPTIONS) against
 # the same provider — only a genuinely different, permitted provider is
 # tried next, and only for this one video.
-TRANSCRIPT_OUTCOMES = ("FORBIDDEN", "NO_CAPTIONS", "RESTRICTED", "RATE_LIMITED", "TRANSIENT_ERROR", "UNKNOWN_ERROR")
+TRANSCRIPT_OUTCOMES = ("FORBIDDEN", "NO_CAPTIONS", "RESTRICTED", "RATE_LIMITED", "PAYMENT_REQUIRED", "TRANSIENT_ERROR", "UNKNOWN_ERROR")
 
 
 def _classify_http_transcript_failure(status_code: int, body_text: str = "") -> str:
     """Sanitized classification — never includes the request URL/key."""
+    if status_code == 402:
+        return "PAYMENT_REQUIRED"
     if status_code in (401, 403):
         return "FORBIDDEN"
     if status_code == 404:
@@ -884,14 +966,14 @@ def _classify_library_exception(exc: Exception) -> str:
 async def tool_get_video_transcript(video_id: str, language: str = "en") -> dict:
     attempts = []  # sanitized trace: provider, outcome, http_status — never keys/secrets
 
-    # METHOD 1: TranscriptAPI.com — free 100 credits/month, no proxy needed
-    if TRANSCRIPT_API_KEY:
+    # METHOD 1: TranscriptAPI.com — rotates across every configured key
+    for api_key in TRANSCRIPT_API_KEYS.all_for_retry():
         try:
             async with httpx.AsyncClient(timeout=30) as client:
                 r = await client.get(
                     "https://transcriptapi.com/api/v2/youtube/transcript",
                     params={"video_url": video_id, "send_metadata": "true"},
-                    headers={"Authorization": f"Bearer {TRANSCRIPT_API_KEY}"}
+                    headers={"Authorization": f"Bearer {api_key}"}
                 )
                 if r.status_code == 200:
                     data = r.json()
@@ -917,6 +999,7 @@ async def tool_get_video_transcript(video_id: str, language: str = "en") -> dict
                                 "attempts": attempts,
                             }
                         attempts.append({"provider": "transcriptapi.com", "http_status": 200, "outcome": "RESTRICTED", "note": "Response had no usable text (<=50 chars) — treating as partial/unusable, not a transcript."})
+                        break  # a 200 with empty content isn't a key problem — don't burn other keys on it
                     elif isinstance(data, dict) and data.get("content"):
                         return {
                             "video_id": video_id,
@@ -930,13 +1013,23 @@ async def tool_get_video_transcript(video_id: str, language: str = "en") -> dict
                         }
                     else:
                         attempts.append({"provider": "transcriptapi.com", "http_status": 200, "outcome": "NO_CAPTIONS"})
+                        break
                 else:
-                    attempts.append({"provider": "transcriptapi.com", "http_status": r.status_code, "outcome": _classify_http_transcript_failure(r.status_code)})
+                    outcome = _classify_http_transcript_failure(r.status_code)
+                    attempts.append({"provider": "transcriptapi.com", "http_status": r.status_code, "outcome": outcome})
+                    if outcome == "PAYMENT_REQUIRED":
+                        TRANSCRIPT_API_KEYS.mark_exhausted(api_key)
+                        continue  # this key's credits are gone — try the next configured key
+                    if outcome == "RATE_LIMITED":
+                        TRANSCRIPT_API_KEYS.mark_rate_limited(api_key)
+                        continue
+                    break  # FORBIDDEN/NO_CAPTIONS/etc is about this video, not this key — don't retry other keys
         except Exception as e:
             attempts.append({"provider": "transcriptapi.com", "http_status": None, "outcome": "TRANSIENT_ERROR", "exception": type(e).__name__})
+            break
 
-    # METHOD 2: Supadata.ai — free 100 credits/month, no proxy needed
-    if SUPADATA_API_KEY:
+    # METHOD 2: Supadata.ai — rotates across every configured key
+    for api_key in SUPADATA_KEYS.all_for_retry():
         try:
             video_url = f"https://www.youtube.com/watch?v={video_id}"
             params = {"url": video_url, "text": "true"}
@@ -946,7 +1039,7 @@ async def tool_get_video_transcript(video_id: str, language: str = "en") -> dict
                 r = await client.get(
                     "https://api.supadata.ai/v1/transcript",
                     params=params,
-                    headers={"x-api-key": SUPADATA_API_KEY}
+                    headers={"x-api-key": api_key}
                 )
                 if r.status_code == 200:
                     data = r.json()
@@ -964,10 +1057,20 @@ async def tool_get_video_transcript(video_id: str, language: str = "en") -> dict
                             "attempts": attempts,
                         }
                     attempts.append({"provider": "supadata.ai", "http_status": 200, "outcome": "NO_CAPTIONS"})
+                    break
                 else:
-                    attempts.append({"provider": "supadata.ai", "http_status": r.status_code, "outcome": _classify_http_transcript_failure(r.status_code)})
+                    outcome = _classify_http_transcript_failure(r.status_code)
+                    attempts.append({"provider": "supadata.ai", "http_status": r.status_code, "outcome": outcome})
+                    if outcome == "PAYMENT_REQUIRED":
+                        SUPADATA_KEYS.mark_exhausted(api_key)
+                        continue
+                    if outcome == "RATE_LIMITED":
+                        SUPADATA_KEYS.mark_rate_limited(api_key)
+                        continue
+                    break
         except Exception as e:
             attempts.append({"provider": "supadata.ai", "http_status": None, "outcome": "TRANSIENT_ERROR", "exception": type(e).__name__})
+            break
 
     # METHOD 3: youtube-transcript-api library with optional proxy
     try:
@@ -1010,26 +1113,36 @@ async def tool_get_video_transcript(video_id: str, language: str = "en") -> dict
         attempts.append({"provider": "youtube-transcript-api", "http_status": None, "outcome": outcome, "exception": type(e).__name__})
 
     # Every provider failed — return a STRUCTURED failure, not a vague string.
-    # The final/most-informative outcome wins; FORBIDDEN/NO_CAPTIONS are
-    # treated as permanent for THIS request (no further retry against the
-    # provider that returned them — a caller retrying later, e.g. after
-    # fixing an IP/proxy issue, is a new request, not a retry loop here).
+    # The summary message now reflects EVERY distinct outcome actually seen
+    # (e.g. one provider out of credits + another rate-limited + a third
+    # IP-blocked), instead of collapsing mixed failures into one outcome's
+    # generic wording (the fix-sheet smoke test caught this: a 402 + a 429
+    # were both being described as "401/403 or an IP block").
     final_outcome = next((a["outcome"] for a in reversed(attempts) if a["outcome"] != "UNKNOWN_ERROR"), (attempts[-1]["outcome"] if attempts else "UNKNOWN_ERROR"))
-    outcome_messages = {
-        "FORBIDDEN": "Every configured provider refused this request (401/403 or an IP/request block). "
-                     "This is commonly YouTube blocking datacenter/cloud IPs — not a code bug. "
-                     "No automatic retry was made against the provider that returned this.",
-        "NO_CAPTIONS": "No provider found captions/a transcript for this video. The video may genuinely have none.",
-        "RESTRICTED": "A provider responded but could not return usable transcript content for this video.",
-        "RATE_LIMITED": "A provider's rate limit was hit. Retrying immediately will likely fail again.",
-        "TRANSIENT_ERROR": "A provider had a transient failure (timeout/5xx). Retrying later may succeed.",
-        "UNKNOWN_ERROR": "No provider configured, or all failed for an unclassified reason.",
+    PER_PROVIDER_REASON = {
+        "FORBIDDEN": "refused the request (401/403 or an IP/request block — commonly YouTube blocking datacenter/cloud IPs)",
+        "NO_CAPTIONS": "found no captions/transcript for this video",
+        "RESTRICTED": "responded but returned no usable transcript content",
+        "RATE_LIMITED": "hit its rate limit",
+        "PAYMENT_REQUIRED": "has no credits left on the configured key (HTTP 402)",
+        "TRANSIENT_ERROR": "had a transient failure (timeout/5xx)",
+        "UNKNOWN_ERROR": "failed for an unclassified reason",
     }
+    distinct_outcomes = {a["outcome"] for a in attempts}
+    if not attempts:
+        error_message = "No transcript provider is configured on the server."
+    elif len(distinct_outcomes) == 1:
+        only = next(iter(distinct_outcomes))
+        error_message = f"Every configured provider {PER_PROVIDER_REASON.get(only, 'failed')}. No automatic retry was made against a provider that failed this way."
+    else:
+        per_provider_lines = [f"{a['provider']} {PER_PROVIDER_REASON.get(a['outcome'], 'failed')} (HTTP {a['http_status']})" for a in attempts]
+        error_message = "Providers failed for DIFFERENT reasons, not all the same: " + "; ".join(per_provider_lines) + ". Fix each separately — see 'attempts' for detail."
     return {
         "video_id": video_id,
         "status": "ERROR",
         "outcome": final_outcome,
-        "error": outcome_messages.get(final_outcome, "Transcript unavailable."),
+        "distinct_outcomes": sorted(distinct_outcomes),
+        "error": error_message,
         "attempts": attempts,
         "providers_tried": [a["provider"] for a in attempts],
         "source": "all methods failed",

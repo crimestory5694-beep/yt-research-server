@@ -28,11 +28,25 @@ except ImportError:
     HAS_BS4 = False
 
 # ============ CONFIG ============
-SERPER_API_KEY = os.environ.get("SERPER_API_KEY", "")
-TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY", "")
-GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY", "")
+# SERPER_API_KEY / TAVILY_API_KEY / GOOGLE_API_KEY / GEMINI_API_KEY /
+# GROQ_API_KEY each accept a COMMA-SEPARATED LIST of keys now (e.g.
+# "key1,key2,key3") — key_pool.py rotates to the next live key when one is
+# rate-limited/out of quota, instead of the whole feature dying for the day.
+# A single key still works exactly as before (treated as a 1-item list).
+from key_pool import GEMINI_KEYS, GROQ_KEYS, SERPER_KEYS, TAVILY_KEYS, GOOGLE_CSE_KEYS, YOUTUBE_KEYS, all_pools
+
 GOOGLE_CX = os.environ.get("GOOGLE_CX", "")
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+# Back-compat: a few call sites below still read these as plain "is anything
+# configured" booleans/strings — kept as a snapshot of the FIRST configured
+# key. Actual rotation across multiple keys happens in the functions that do
+# the real HTTP calls (_serper_search, _tavily_search, _gemini_judge,
+# _groq_judge, and the *_health_check functions), which pull fresh keys from
+# the pools above rather than this snapshot.
+SERPER_API_KEY = SERPER_KEYS.get() or ""
+TAVILY_API_KEY = TAVILY_KEYS.get() or ""
+GOOGLE_API_KEY = GOOGLE_CSE_KEYS.get() or ""
+GEMINI_API_KEY = GEMINI_KEYS.get() or ""
+GROQ_API_KEY = GROQ_KEYS.get() or ""
 # gemini-2.0-flash and gemini-2.5-flash were both retired from the free tier
 # (confirmed via the API's own deprecation error, which pointed at
 # gemini-3.8-flash — a paid-tier model). gemini-3.6-flash is the current
@@ -43,7 +57,6 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.6-flash")
 # is confirmed rate-limited/unavailable for a given call, so claim verification
 # doesn't silently drop to the much weaker keyword heuristic every time
 # Gemini's free-tier quota runs out (which testing showed happens fast).
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 
 BROWSER_UA = (
@@ -196,48 +209,60 @@ async def _google_search(query: str, max_results: int = 5, language: str = "en")
 
 
 async def _serper_search(query: str, max_results: int = 5, language: str = "en") -> list:
-    """Serper.dev Google SERP (optional)."""
-    if not SERPER_API_KEY:
-        return []
-    try:
-        async with httpx.AsyncClient() as c:
-            res = await c.post(
-                "https://google.serper.dev/search",
-                json={"q": query, "num": min(max_results, 10), "gl": "us", "hl": language},
-                headers={"X-API-KEY": SERPER_API_KEY, "Content-Type": "application/json"},
-                timeout=12,
-            )
-        if res.status_code != 200:
-            return []
-        return [
-            {"title": it.get("title", ""), "url": it.get("link", ""), "snippet": it.get("snippet", ""), "source": "serper"}
-            for it in res.json().get("organic", [])[:max_results]
-        ]
-    except Exception as e:
-        print(f"Serper: {e}")
-        return []
+    """Serper.dev Google SERP (optional). Rotates across every configured key."""
+    for key in SERPER_KEYS.all_for_retry():
+        try:
+            async with httpx.AsyncClient() as c:
+                res = await c.post(
+                    "https://google.serper.dev/search",
+                    json={"q": query, "num": min(max_results, 10), "gl": "us", "hl": language},
+                    headers={"X-API-KEY": key, "Content-Type": "application/json"},
+                    timeout=12,
+                )
+            if res.status_code == 429:
+                SERPER_KEYS.mark_rate_limited(key)
+                continue
+            if res.status_code in (401, 403):
+                SERPER_KEYS.mark_exhausted(key)
+                continue
+            if res.status_code != 200:
+                return []
+            return [
+                {"title": it.get("title", ""), "url": it.get("link", ""), "snippet": it.get("snippet", ""), "source": "serper"}
+                for it in res.json().get("organic", [])[:max_results]
+            ]
+        except Exception as e:
+            print(f"Serper: {e}")
+            continue
+    return []
 
 
 async def _tavily_search(query: str, max_results: int = 5) -> list:
-    """Tavily AI search (optional)."""
-    if not TAVILY_API_KEY:
-        return []
-    try:
-        async with httpx.AsyncClient() as c:
-            res = await c.post(
-                "https://api.tavily.com/search",
-                json={"api_key": TAVILY_API_KEY, "query": query, "max_results": min(max_results, 10), "search_depth": "basic"},
-                timeout=15,
-            )
-        if res.status_code != 200:
-            return []
-        return [
-            {"title": it.get("title", ""), "url": it.get("url", ""), "snippet": it.get("content", ""), "source": "tavily"}
-            for it in res.json().get("results", [])[:max_results]
-        ]
-    except Exception as e:
-        print(f"Tavily: {e}")
-        return []
+    """Tavily AI search (optional). Rotates across every configured key."""
+    for key in TAVILY_KEYS.all_for_retry():
+        try:
+            async with httpx.AsyncClient() as c:
+                res = await c.post(
+                    "https://api.tavily.com/search",
+                    json={"api_key": key, "query": query, "max_results": min(max_results, 10), "search_depth": "basic"},
+                    timeout=15,
+                )
+            if res.status_code == 429:
+                TAVILY_KEYS.mark_rate_limited(key)
+                continue
+            if res.status_code in (401, 403):
+                TAVILY_KEYS.mark_exhausted(key)
+                continue
+            if res.status_code != 200:
+                return []
+            return [
+                {"title": it.get("title", ""), "url": it.get("url", ""), "snippet": it.get("content", ""), "source": "tavily"}
+                for it in res.json().get("results", [])[:max_results]
+            ]
+        except Exception as e:
+            print(f"Tavily: {e}")
+            continue
+    return []
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -544,7 +569,8 @@ async def _groq_judge(claim: str, source_title: str, source_content: str) -> dic
     request — so claim verification keeps using a real LLM judgment instead
     of dropping straight to the much weaker keyword heuristic every time
     Gemini's quota runs out."""
-    if not GROQ_API_KEY:
+    groq_keys = GROQ_KEYS.all_for_retry()
+    if not groq_keys:
         return {"verdict": "UNKNOWN", "reason": "GROQ_API_KEY not configured"}
     if not source_content or not source_content.strip():
         return {"verdict": "IRRELEVANT", "reason": "No content could be retrieved from this source (empty page/snippet) — nothing to evaluate."}
@@ -557,36 +583,41 @@ async def _groq_judge(claim: str, source_title: str, source_content: str) -> dic
     # next Groq deprecation doesn't silently break this fallback again.
     models_to_try = [GROQ_MODEL] + [m for m in ("openai/gpt-oss-120b", "llama-3.1-8b-instant") if m != GROQ_MODEL]
     last_err = ""
-    try:
-        async with httpx.AsyncClient() as c:
-            for model in models_to_try:
-                res = await c.post(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-                    json={
-                        "model": model,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0,
-                        "max_tokens": 300,
-                    },
-                    timeout=20,
-                )
-                if res.status_code == 429:
-                    return {"verdict": "UNKNOWN", "reason": f"RATE_LIMITED: Groq free-tier quota exceeded too — rotate GROQ_API_KEY. Detail: {res.text[:300]}"}
-                if res.status_code == 404:
-                    # This model name is deprecated/unknown — try the next one.
-                    last_err = f"404 on model '{model}': {res.text[:200]}"
-                    continue
-                if res.status_code != 200:
-                    return {"verdict": "UNKNOWN", "reason": f"Groq API error: status={res.status_code} body={res.text[:300]}"}
-                data = res.json()
-                text = data.get("choices", [{}])[0].get("message", {}).get("content", "")
-                parsed = _parse_judge_response(text)
-                parsed["reason"] = "[via Groq fallback — Gemini was unavailable] " + parsed["reason"]
-                return parsed
-        return {"verdict": "UNKNOWN", "reason": f"Groq API error: all model names tried were rejected (likely deprecated) — set GROQ_MODEL to a current model from console.groq.com/docs/models. Last: {last_err}"}
-    except Exception as e:
-        return {"verdict": "UNKNOWN", "reason": f"Groq call failed: {type(e).__name__}: {e}" if str(e) else f"Groq call failed: {type(e).__name__} (no further detail — likely a timeout)"}
+    for groq_key in groq_keys:  # rotate across every configured GROQ_API_KEY on 429
+        try:
+            async with httpx.AsyncClient() as c:
+                for model in models_to_try:
+                    res = await c.post(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {groq_key}"},
+                        json={
+                            "model": model,
+                            "messages": [{"role": "user", "content": prompt}],
+                            "temperature": 0,
+                            "max_tokens": 300,
+                        },
+                        timeout=20,
+                    )
+                    if res.status_code == 429:
+                        GROQ_KEYS.mark_rate_limited(groq_key)
+                        last_err = f"RATE_LIMITED on this key: {res.text[:200]}"
+                        break  # try the next key, not the next model
+                    if res.status_code == 404:
+                        # This model name is deprecated/unknown — try the next one.
+                        last_err = f"404 on model '{model}': {res.text[:200]}"
+                        continue
+                    if res.status_code != 200:
+                        last_err = f"status={res.status_code} body={res.text[:300]}"
+                        break
+                    data = res.json()
+                    text = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+                    parsed = _parse_judge_response(text)
+                    parsed["reason"] = "[via Groq fallback — Gemini was unavailable] " + parsed["reason"]
+                    return parsed
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}" if str(e) else f"{type(e).__name__} (likely a timeout)"
+            continue
+    return {"verdict": "UNKNOWN", "reason": f"RATE_LIMITED: Groq failed on all {len(groq_keys)} configured key(s) — add more comma-separated keys to GROQ_API_KEY. Last: {last_err}" if "RATE_LIMITED" in last_err else f"Groq API error on all configured key(s): {last_err}"}
 
 
 async def _gemini_judge(claim: str, source_title: str, source_content: str) -> dict:
@@ -594,7 +625,8 @@ async def _gemini_judge(claim: str, source_title: str, source_content: str) -> d
     Returns {"verdict": "SUPPORTS"|"REFUTES"|"IRRELEVANT"|"UNKNOWN", "reason": str}.
     UNKNOWN means the call failed/couldn't be parsed — callers should treat that
     like "no usable evidence", never like support."""
-    if not GEMINI_API_KEY:
+    gemini_keys = GEMINI_KEYS.all_for_retry()
+    if not gemini_keys:
         return {"verdict": "UNKNOWN", "reason": "GEMINI_API_KEY not configured"}
     if not source_content or not source_content.strip():
         # Don't spend an API call (and risk a 429/503) asking Gemini to judge
@@ -626,68 +658,71 @@ async def _gemini_judge(claim: str, source_title: str, source_content: str) -> d
     # free-tier name, before giving up.
     models_to_try = [GEMINI_MODEL] + (["gemini-3.6-flash"] if GEMINI_MODEL != "gemini-3.6-flash" else [])
     last_err = ""
-    rate_limited = False
-    try:
-        async with httpx.AsyncClient() as c:
-            res = None
-            for model in models_to_try:
-                req_body = body
-                # 503 UNAVAILABLE ("model is currently experiencing high
-                # demand") is transient per Google's own error text — retry
-                # the SAME model a couple of times with a short backoff
-                # before moving on, instead of giving up on one 503 (seen in
-                # Retest #8). 502/504 are the same kind of transient
-                # gateway error and get the same treatment.
-                for backoff_attempt in range(3):
-                    res = await c.post(
-                        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                        params={"key": GEMINI_API_KEY},
-                        json=req_body,
-                        timeout=20,
-                    )
-                    if res.status_code == 400 and "thinkingConfig" in res.text:
-                        # This model/API version doesn't accept thinkingConfig —
-                        # retry the same model once without it rather than
-                        # treating it as a hard failure.
-                        req_body = body_no_thinking_cfg
+    for gemini_key in gemini_keys:  # rotate across every configured GEMINI_API_KEY on 429
+        rate_limited = False
+        try:
+            async with httpx.AsyncClient() as c:
+                res = None
+                for model in models_to_try:
+                    req_body = body
+                    # 503 UNAVAILABLE ("model is currently experiencing high
+                    # demand") is transient per Google's own error text — retry
+                    # the SAME model a couple of times with a short backoff
+                    # before moving on, instead of giving up on one 503 (seen in
+                    # Retest #8). 502/504 are the same kind of transient
+                    # gateway error and get the same treatment.
+                    for backoff_attempt in range(3):
                         res = await c.post(
                             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                            params={"key": GEMINI_API_KEY},
+                            params={"key": gemini_key},
                             json=req_body,
                             timeout=20,
                         )
-                    if res.status_code not in (502, 503, 504) or backoff_attempt == 2:
+                        if res.status_code == 400 and "thinkingConfig" in res.text:
+                            # This model/API version doesn't accept thinkingConfig —
+                            # retry the same model once without it rather than
+                            # treating it as a hard failure.
+                            req_body = body_no_thinking_cfg
+                            res = await c.post(
+                                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                                params={"key": gemini_key},
+                                json=req_body,
+                                timeout=20,
+                            )
+                        if res.status_code not in (502, 503, 504) or backoff_attempt == 2:
+                            break
+                        await asyncio.sleep(0.75 * (2 ** backoff_attempt))  # 0.75s, 1.5s
+                    if res.status_code == 200:
                         break
-                    await asyncio.sleep(0.75 * (2 ** backoff_attempt))  # 0.75s, 1.5s
-                if res.status_code == 200:
-                    break
-                if res.status_code == 429:
-                    # Quota/rate limit — trying another model name won't help,
-                    # it's the same key's quota. Stop here so the caller can
-                    # surface this distinctly (so you know to rotate keys)
-                    # rather than looking like a generic failure.
-                    rate_limited = True
-                    last_err = f"model={model} status=429 body={res.text[:300]}"
-                    break
-                last_err = f"model={model} status={res.status_code} body={res.text[:300]}"
-        if rate_limited:
-            return {"verdict": "UNKNOWN", "reason": f"RATE_LIMITED: Gemini free-tier quota exceeded — rotate to a different GEMINI_API_KEY. Detail: {last_err}"}
-        if res is not None and res.status_code in (502, 503, 504):
-            return {"verdict": "UNKNOWN", "reason": f"UNAVAILABLE: Gemini is temporarily overloaded (tried {res.status_code} 3x with backoff) — this is transient on Google's side, not a key/quota problem; retry the check shortly. Detail: {last_err}"}
-        if res is None or res.status_code != 200:
-            return {"verdict": "UNKNOWN", "reason": f"Gemini API error: {last_err}"}
-        data = res.json()
-        candidate = (data.get("candidates") or [{}])[0]
-        finish_reason = candidate.get("finishReason", "")
-        text = (
-            candidate
-            .get("content", {})
-            .get("parts", [{}])[0]
-            .get("text", "")
-        )
-        return _parse_judge_response(text, finish_reason)
-    except Exception as e:
-        return {"verdict": "UNKNOWN", "reason": f"Gemini call failed: {type(e).__name__}: {e}" if str(e) else f"Gemini call failed: {type(e).__name__} (no further detail — likely a timeout)"}
+                    if res.status_code == 429:
+                        # Quota/rate limit on THIS key — trying another model
+                        # name won't help, it's the same key's quota. Mark
+                        # this key and move to the next configured key.
+                        rate_limited = True
+                        last_err = f"model={model} status=429 body={res.text[:300]}"
+                        break
+                    last_err = f"model={model} status={res.status_code} body={res.text[:300]}"
+            if rate_limited:
+                GEMINI_KEYS.mark_exhausted(gemini_key)
+                continue  # try the next configured key
+            if res is not None and res.status_code in (502, 503, 504):
+                return {"verdict": "UNKNOWN", "reason": f"UNAVAILABLE: Gemini is temporarily overloaded (tried {res.status_code} 3x with backoff) — this is transient on Google's side, not a key/quota problem; retry the check shortly. Detail: {last_err}"}
+            if res is None or res.status_code != 200:
+                return {"verdict": "UNKNOWN", "reason": f"Gemini API error: {last_err}"}
+            data = res.json()
+            candidate = (data.get("candidates") or [{}])[0]
+            finish_reason = candidate.get("finishReason", "")
+            text = (
+                candidate
+                .get("content", {})
+                .get("parts", [{}])[0]
+                .get("text", "")
+            )
+            return _parse_judge_response(text, finish_reason)
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}" if str(e) else f"{type(e).__name__} (likely a timeout)"
+            continue
+    return {"verdict": "UNKNOWN", "reason": f"RATE_LIMITED: Gemini free-tier quota exceeded on all {len(gemini_keys)} configured key(s) — add more comma-separated keys to GEMINI_API_KEY. Detail: {last_err}" if gemini_keys else "GEMINI_API_KEY not configured"}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1005,14 +1040,27 @@ async def _check_one_source(claim: str, r: dict, use_llm: bool, quota_state: Opt
         judged = await _gemini_judge(claim, r.get("title", ""), content or r.get("snippet", ""))
         verdict = judged["verdict"]
         reason = judged["reason"]
-        if ("RATE_LIMITED" in reason or "UNAVAILABLE" in reason) and GROQ_API_KEY:
-            # Gemini hit a wall on THIS call too — try Groq right away for
-            # this same source instead of settling for UNKNOWN, and flag the
-            # shared state so the rest of the batch skips straight to Groq.
-            if quota_state is not None:
+        # BUG FIX (found via live smoke test 2026-12-13): this used to only
+        # fall back to Groq when `reason` contained the literal substring
+        # "RATE_LIMITED" or "UNAVAILABLE" — but a plain network timeout
+        # produces "Gemini call failed: ReadTimeout: ..." which matches
+        # NEITHER, so Groq was never invoked and every timed-out source came
+        # back UNKNOWN even with GROQ_API_KEY configured and healthy. Now
+        # ANY Gemini failure (verdict == UNKNOWN, whatever the reason text)
+        # falls back to Groq when it's configured.
+        gemini_failed = verdict == "UNKNOWN"
+        if gemini_failed and GROQ_API_KEY:
+            # Only treat this as "Gemini is down for the rest of the batch"
+            # when it's actually a quota/overload signal — a one-off timeout
+            # on a slow page shouldn't make every other source skip Gemini.
+            if quota_state is not None and ("RATE_LIMITED" in reason or "UNAVAILABLE" in reason):
                 quota_state["rate_limited"] = True
             judged2 = await _groq_judge(claim, r.get("title", ""), content or r.get("snippet", ""))
             verdict, reason = judged2["verdict"], judged2["reason"]
+            if judged2["verdict"] == "UNKNOWN":
+                # Both LLMs failed — say so plainly instead of hiding behind
+                # whichever one failed last.
+                reason = f"Both LLM judges failed. Gemini: {judged['reason']} | Groq: {judged2['reason']}"
         elif quota_state is not None and "RATE_LIMITED" in reason:
             quota_state["rate_limited"] = True
     else:
@@ -1606,6 +1654,15 @@ async def _h_research_api_status(_args: dict) -> dict:
     serper_r, tavily_r, gemini_r, groq_r = await asyncio.gather(
         _serper_health_check(), _tavily_health_check(), _gemini_health_check(), _groq_health_check()
     )
+    # DEV note (fixed 2026-12-13 after a live smoke test flagged this): include
+    # a dedicated YouTube status line — it was previously missing from this
+    # tool entirely, so "operational" could only ever be inferred from other
+    # calls succeeding, not actually checked here.
+    youtube_pool = YOUTUBE_KEYS.status()
+    youtube_status = {
+        "status": "✅ Configured" if YOUTUBE_KEYS.configured() else "➖ Not set",
+        "note": f"{youtube_pool['live_keys']}/{youtube_pool['configured_keys']} key(s) currently live (not in cooldown). Health not live-tested here (would cost quota) — see get_channel_stats for a live call.",
+    }
     engines = {
         "wikipedia": {"status": "✅ Always on", "note": "Free API, no key needed. Rate-limited + cached.", "cache_size": len(_wiki_cache)},
         "duckduckgo": {"status": "✅ Always on" if HAS_BS4 else "⚠️ beautifulsoup4 not installed", "note": "HTML scrape, no key needed. May be blocked from some server IPs."},
@@ -1617,14 +1674,30 @@ async def _h_research_api_status(_args: dict) -> dict:
         "tavily": tavily_r,
         "gemini": gemini_r,
         "groq": groq_r,
+        "youtube": youtube_status,
     }
+    # Key-pool visibility: how many keys are configured per provider, and how
+    # many are currently live (not cooling down from a quota/rate-limit hit).
+    # Meer runs a heavy multi-channel operation and this is what tells him
+    # whether adding more comma-separated keys to an env var would help.
+    key_pools = {p.name: p.status() for p in all_pools()}
+
     gemini_rate_limited = "RATE_LIMITED" in engines["gemini"]["status"]
     groq_working = engines["groq"]["status"].startswith("✅")
+    tavily_broken = engines["tavily"]["status"].startswith("❌")
+    serper_broken = engines["serper"]["status"].startswith("❌")
     # Only escalate to the loud "replace your key now" banner when there's
     # genuinely no real-LLM fallback left — Groq configured and healthy means
     # verify_claims keeps getting actual LLM judgments even while Gemini's
     # quota is exhausted, so it isn't an emergency in that case.
     needs_action = gemini_rate_limited and not groq_working
+    action_items = []
+    if needs_action:
+        action_items.append("Replace GEMINI_API_KEY on Render with a different key, or set GROQ_API_KEY as a fallback — current Gemini key has hit its quota and no working fallback is configured.")
+    if tavily_broken:
+        action_items.append(f"Tavily is broken: {engines['tavily']['note']} — replace TAVILY_API_KEY on Render.")
+    if serper_broken:
+        action_items.append(f"Serper is broken: {engines['serper']['note']} — replace SERPER_API_KEY on Render.")
     out = ""
     if needs_action:
         # First line, in caps, with the concrete action — not buried after
@@ -1635,16 +1708,22 @@ async def _h_research_api_status(_args: dict) -> dict:
                 "with a different Gemini key, or set GROQ_API_KEY as a free fallback judge.\n\n")
     elif gemini_rate_limited and groq_working:
         out += "ℹ️ Gemini's quota is exhausted right now, but Groq is configured and working — verify_claims will automatically use Groq as a fallback judge, so no action is needed immediately.\n\n"
+    if tavily_broken or serper_broken:
+        out += "🛑 " + " / ".join(a for a in action_items if "Gemini" not in a) + "\n\n"
     out += "## Research Server — API Status\n\n| Engine | Status | Details |\n|--------|--------|--------|\n"
     for name, info in engines.items():
         out += f"| {name} | {info['status']} | {info['note']} |\n"
+    out += "\n### Key pools (how many keys configured per provider, comma-separated in the env var)\n\n| Provider | Configured keys | Live now | Env var |\n|---|---|---|---|\n"
+    for name, p in key_pools.items():
+        out += f"| {name} | {p['configured_keys']} | {p['live_keys']} | `{p['env_var']}` |\n"
     out += "\n⚠️ If `gemini` shows RATE_LIMITED and `groq` isn't working either, verify_claims will fall back to a less reliable keyword check until you add a fresh key.\n"
     return {
         "engines": engines,
+        "key_pools": key_pools,
         "report": out,
         "gemini_rate_limited": gemini_rate_limited,
         "groq_working": groq_working,
-        "action_required": "Replace GEMINI_API_KEY on Render with a different key, or set GROQ_API_KEY as a fallback — current Gemini key has hit its quota and no working fallback is configured." if needs_action else None,
+        "action_required": "; ".join(action_items) if action_items else None,
     }
 
 

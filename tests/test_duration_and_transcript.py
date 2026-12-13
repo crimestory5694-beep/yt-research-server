@@ -197,8 +197,8 @@ def test_qa25_structured_failure_shape(monkeypatch):
     string with no classification, and never containing API keys."""
     import asyncio
 
-    monkeypatch.setattr(main, "TRANSCRIPT_API_KEY", None)
-    monkeypatch.setattr(main, "SUPADATA_API_KEY", None)
+    monkeypatch.setattr(main.TRANSCRIPT_API_KEYS, "all_for_retry", lambda: [])
+    monkeypatch.setattr(main.SUPADATA_KEYS, "all_for_retry", lambda: [])
     monkeypatch.setattr(main, "WEBSHARE_USER", None)
     monkeypatch.setattr(main, "WEBSHARE_PASS", None)
     monkeypatch.setattr(main, "PROXY_URL", None)

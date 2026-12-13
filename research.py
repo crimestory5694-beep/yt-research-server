@@ -1683,6 +1683,14 @@ async def _h_research_api_status(_args: dict) -> dict:
     key_pools = {p.name: p.status() for p in all_pools()}
 
     gemini_rate_limited = "RATE_LIMITED" in engines["gemini"]["status"]
+    # Fix (2026-12-13, smoke test P2: "action_required does not reflect
+    # Gemini unavailability"): a live run hit a plain 503 UNAVAILABLE ("high
+    # demand"), which _gemini_health_check reports as "❌ Error 503" — that
+    # string contains neither "RATE_LIMITED" nor a ❌/🛑 the old check looked
+    # for in the right place, so needs_action/action_required stayed null
+    # even though Gemini was genuinely down. gemini_broken now catches ANY
+    # failing status (❌ or 🛑), not just the quota-specific one.
+    gemini_broken = engines["gemini"]["status"].startswith(("❌", "🛑"))
     groq_working = engines["groq"]["status"].startswith("✅")
     tavily_broken = engines["tavily"]["status"].startswith("❌")
     serper_broken = engines["serper"]["status"].startswith("❌")
@@ -1690,24 +1698,36 @@ async def _h_research_api_status(_args: dict) -> dict:
     # genuinely no real-LLM fallback left — Groq configured and healthy means
     # verify_claims keeps getting actual LLM judgments even while Gemini's
     # quota is exhausted, so it isn't an emergency in that case.
-    needs_action = gemini_rate_limited and not groq_working
+    needs_action = gemini_broken and not groq_working
     action_items = []
     if needs_action:
-        action_items.append("Replace GEMINI_API_KEY on Render with a different key, or set GROQ_API_KEY as a fallback — current Gemini key has hit its quota and no working fallback is configured.")
+        if gemini_rate_limited:
+            action_items.append("Replace GEMINI_API_KEY on Render with a different key, or set GROQ_API_KEY as a fallback — current Gemini key has hit its quota and no working fallback is configured.")
+        else:
+            action_items.append(f"Gemini is down ({engines['gemini']['status']}): {engines['gemini']['note']} — and no working Groq fallback is configured either. Set GROQ_API_KEY as a fallback, or wait for Gemini to recover.")
     if tavily_broken:
         action_items.append(f"Tavily is broken: {engines['tavily']['note']} — replace TAVILY_API_KEY on Render.")
     if serper_broken:
         action_items.append(f"Serper is broken: {engines['serper']['note']} — replace SERPER_API_KEY on Render.")
     out = ""
-    if needs_action:
+    if needs_action and gemini_rate_limited:
         # First line, in caps, with the concrete action — not buried after
         # the table — so a chat client summarizing this tool's output can't
         # easily drop it.
         out += ("🛑 ACTION REQUIRED — GEMINI_API_KEY QUOTA EXCEEDED 🛑\n"
                 "Replace GEMINI_API_KEY on Render now (Environment tab -> edit the value -> Save, rebuild, and deploy) "
                 "with a different Gemini key, or set GROQ_API_KEY as a free fallback judge.\n\n")
+    elif needs_action:
+        # Gemini is broken for some OTHER reason than quota (e.g. a plain
+        # 503/UNAVAILABLE "high demand" error) — don't tell Meer to rotate a
+        # key that isn't actually the problem.
+        out += (f"🛑 ACTION REQUIRED — GEMINI IS DOWN ({engines['gemini']['status']}) 🛑\n"
+                f"{engines['gemini']['note']} No working Groq fallback is configured either — "
+                "set GROQ_API_KEY on Render as a free fallback judge, or wait for Gemini to recover.\n\n")
     elif gemini_rate_limited and groq_working:
         out += "ℹ️ Gemini's quota is exhausted right now, but Groq is configured and working — verify_claims will automatically use Groq as a fallback judge, so no action is needed immediately.\n\n"
+    elif gemini_broken and groq_working:
+        out += f"ℹ️ Gemini is currently down ({engines['gemini']['status']}), but Groq is configured and working — verify_claims will automatically use Groq as a fallback judge, so no action is needed immediately.\n\n"
     if tavily_broken or serper_broken:
         out += "🛑 " + " / ".join(a for a in action_items if "Gemini" not in a) + "\n\n"
     out += "## Research Server — API Status\n\n| Engine | Status | Details |\n|--------|--------|--------|\n"

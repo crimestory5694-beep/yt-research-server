@@ -90,6 +90,7 @@ def test_qa29_one_bad_record_does_not_crash_whole_list(monkeypatch):
     async def fake_yt_get(endpoint, params):
         if endpoint == "channels":
             return {"items": [{
+                "id": "UCtest",
                 "statistics": {"viewCount": "100000", "videoCount": "10", "subscriberCount": "5000"},
                 "snippet": {"title": "Test Channel"},
                 "contentDetails": {"relatedPlaylists": {"uploads": "UUtest"}},
@@ -134,6 +135,7 @@ def test_qa31_pagination_dedupes_ids(monkeypatch):
     async def fake_yt_get(endpoint, params):
         if endpoint == "channels":
             return {"items": [{
+                "id": "UCx",
                 "statistics": {"viewCount": "1000", "videoCount": "2", "subscriberCount": "10"},
                 "snippet": {"title": "C"},
                 "contentDetails": {"relatedPlaylists": {"uploads": "UUx"}},
@@ -220,3 +222,59 @@ def test_qa25_structured_failure_shape(monkeypatch):
     assert "attempts" in result
     for a in result["attempts"]:
         assert "key" not in str(a).lower() or "api" not in str(a).lower()  # no leaked secrets in trace
+
+
+def test_resolve_channel_handle_uses_forhandle_not_id(monkeypatch):
+    """Fix (smoke test P1): an @handle (what every channel page shows today)
+    used to get passed straight into channels.list's `id` param, which only
+    accepts a real UC... id, so @MrBeast-style lookups always came back
+    "Channel not found". resolve_channel must try forHandle for a non-UC-id
+    reference, and must NOT burn a search.list call (100 units) doing it."""
+    import asyncio
+
+    calls = []
+
+    async def fake_yt_get(endpoint, params):
+        calls.append((endpoint, dict(params)))
+        if endpoint == "channels" and params.get("forHandle") == "@MrBeast":
+            return {"items": [{
+                "id": "UCX6OQ3DkcsbYNE6H8uQQuVA",
+                "statistics": {"viewCount": "1", "videoCount": "1", "subscriberCount": "1"},
+                "snippet": {"title": "MrBeast"},
+                "contentDetails": {"relatedPlaylists": {"uploads": "UU_x"}},
+            }]}
+        return {"items": []}
+
+    monkeypatch.setattr(main, "yt_get", fake_yt_get)
+
+    item = asyncio.run(main.resolve_channel("@MrBeast"))
+    assert item is not None
+    assert item["id"] == "UCX6OQ3DkcsbYNE6H8uQQuVA"
+    assert all(ep != "search" for ep, _ in calls)
+    assert any(p.get("forHandle") == "@MrBeast" for ep, p in calls if ep == "channels")
+
+
+def test_resolve_channel_bare_handle_without_at_sign(monkeypatch):
+    import asyncio
+
+    async def fake_yt_get(endpoint, params):
+        if endpoint == "channels" and params.get("forHandle") == "@MrBeast":
+            return {"items": [{"id": "UCX6OQ3DkcsbYNE6H8uQQuVA", "statistics": {}, "snippet": {"title": "MrBeast"}, "contentDetails": {}}]}
+        return {"items": []}
+
+    monkeypatch.setattr(main, "yt_get", fake_yt_get)
+    item = asyncio.run(main.resolve_channel("MrBeast"))
+    assert item is not None and item["id"] == "UCX6OQ3DkcsbYNE6H8uQQuVA"
+
+
+def test_resolve_channel_real_id_still_works(monkeypatch):
+    import asyncio
+
+    async def fake_yt_get(endpoint, params):
+        if endpoint == "channels" and params.get("id") == "UCX6OQ3DkcsbYNE6H8uQQuVA":
+            return {"items": [{"id": "UCX6OQ3DkcsbYNE6H8uQQuVA", "statistics": {}, "snippet": {"title": "MrBeast"}, "contentDetails": {}}]}
+        raise AssertionError("should not fall through to forHandle for a real UC id")
+
+    monkeypatch.setattr(main, "yt_get", fake_yt_get)
+    item = asyncio.run(main.resolve_channel("UCX6OQ3DkcsbYNE6H8uQQuVA"))
+    assert item is not None and item["id"] == "UCX6OQ3DkcsbYNE6H8uQQuVA"

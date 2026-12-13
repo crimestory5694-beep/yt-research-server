@@ -272,15 +272,58 @@ def get_thumbnail(snippet: dict, video_id: str) -> str:
         f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
     )
 
-async def tool_get_channel_stats(channel_id: str) -> dict:
-    data = await yt_get("channels", {"part": "statistics,snippet", "id": channel_id})
+_CHANNEL_ID_RE = re.compile(r"UC[0-9A-Za-z_-]{22}")
+
+
+async def resolve_channel(channel_ref: str, part: str = "contentDetails,statistics,snippet") -> dict | None:
+    """Resolves a channel reference to its channels.list item.
+
+    Fix (2026-12-13, smoke test P1: "Channel handle resolution fails for
+    @MrBeast"): every caller here used to pass channel_id straight through
+    to channels.list's `id` param, which ONLY accepts a real UC... id — an
+    @handle (what every YouTube channel page actually shows today) just
+    came back "Channel not found". This resolves, in order:
+      1. a youtube.com/@handle or /channel/UC... URL (handle/id pulled out)
+      2. a real UC... id, used as `id` directly
+      3. an @handle or bare handle, via `forHandle` (1 quota unit, same
+         call as #2/#4 — never search.list, which would cost 100 units)
+      4. a legacy /user/<name> style username, via `forUsername`
+    Returns the channels.list item dict, or None if nothing resolves.
+    """
+    ref = channel_ref.strip()
+    m = re.search(r"youtube\.com/(channel/|@)([^/?&\s]+)", ref)
+    if m:
+        ref = ("@" + m.group(2)) if m.group(1) == "@" else m.group(2)
+
+    if _CHANNEL_ID_RE.fullmatch(ref):
+        data = await yt_get("channels", {"part": part, "id": ref})
+        items = data.get("items", [])
+        if items:
+            return items[0]
+        # An ID-shaped string YouTube doesn't recognize might still be a
+        # handle that happens to start with "UC" — fall through below.
+
+    handle = ref if ref.startswith("@") else ("@" + ref)
+    data = await yt_get("channels", {"part": part, "forHandle": handle})
     items = data.get("items", [])
-    if not items:
+    if items:
+        return items[0]
+
+    data = await yt_get("channels", {"part": part, "forUsername": ref.lstrip("@")})
+    items = data.get("items", [])
+    if items:
+        return items[0]
+
+    return None
+
+
+async def tool_get_channel_stats(channel_id: str) -> dict:
+    item = await resolve_channel(channel_id, part="statistics,snippet")
+    if not item:
         return {"error": "Channel not found"}
-    item = items[0]
     stats = item["statistics"]
     return {
-        "channel_id": channel_id,
+        "channel_id": item["id"],
         "title": item["snippet"]["title"],
         "subscribers": int(stats.get("subscriberCount", 0)),
         "total_views": int(stats.get("viewCount", 0)),
@@ -290,10 +333,9 @@ async def tool_get_channel_stats(channel_id: str) -> dict:
 
 async def tool_get_channel_videos(channel_id: str, sort_by: str = "newest", max_results: int = 50) -> dict:
     # Fetch channel info — subscribers + uploads playlist
-    ch = await yt_get("channels", {"part": "contentDetails,statistics,snippet", "id": channel_id})
-    if not ch.get("items"):
+    ch_item = await resolve_channel(channel_id)
+    if not ch_item:
         return {"error": "Channel not found"}
-    ch_item = ch["items"][0]
     ch_stats = ch_item["statistics"]
     channel_avg = int(ch_stats.get("viewCount", 0)) // max(int(ch_stats.get("videoCount", 1)), 1)
     subscribers = int(ch_stats.get("subscriberCount", 0))
@@ -409,7 +451,7 @@ async def tool_get_channel_videos(channel_id: str, sort_by: str = "newest", max_
         v["momentum_band"] = calc_momentum_band(v["relative_pace"])
 
     return {
-        "channel_id": channel_id,
+        "channel_id": ch_item["id"],
         "channel_title": channel_title,
         "subscribers": subscribers,
         "channel_avg_views": channel_avg,
@@ -441,7 +483,7 @@ async def tool_get_channel_outliers(channel_id: str, min_outlier_score: float = 
             outliers.append(v)
     outliers.sort(key=lambda x: x["outlier_score"], reverse=True)
     return {
-        "channel_id": channel_id,
+        "channel_id": data.get("channel_id", channel_id),
         "channel_title": channel_title,
         "subscribers": subscribers,
         "channel_avg_views": channel_avg,

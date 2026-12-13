@@ -4,13 +4,21 @@ and research.py (Gemini, Groq, Serper, Tavily, Google CSE).
 
 Why: Meer runs a heavy multi-channel operation and hits free-tier quotas
 constantly. Instead of one key per provider (which just dies for the rest of
-the day the moment it's exhausted), each provider now accepts a
-COMMA-SEPARATED LIST of keys in the same env var, e.g.:
+the day the moment it's exhausted), each provider now collects keys from
+BOTH of these — mix and match freely, whichever is easier on Render's UI:
 
-    GEMINI_API_KEY=key1,key2,key3
+  1. A comma-separated list in the base env var:
+       GEMINI_API_KEY=key1,key2,key3
+  2. Separate NUMBERED env vars sharing the same base name:
+       GEMINI_API_KEY=key1
+       GEMINI_API_KEY1=key2
+       GEMINI_API_KEY2=key3
+     (suffix with or without an underscore both work: GEMINI_API_KEY_2 is
+     also recognized.)
 
-and this pool rotates to the next live key whenever one reports
-quota-exceeded / rate-limited, instead of failing the whole request.
+All discovered keys for a provider are merged into one pool, and it rotates
+to the next live key whenever one reports quota-exceeded/rate-limited,
+instead of failing the whole request.
 
 Honest limitation: cooldown state is in-memory, per-process. On Render it
 resets on every restart/redeploy (same ephemeral-process caveat as
@@ -21,6 +29,7 @@ quota tracker across deploys.
 from __future__ import annotations
 
 import os
+import re
 import time
 import threading
 from typing import Optional
@@ -30,11 +39,29 @@ class KeyPool:
     def __init__(self, name: str, env_var: str):
         self.name = name
         self.env_var = env_var
-        raw = os.environ.get(env_var, "")
-        self._keys = [k.strip() for k in raw.replace(";", ",").split(",") if k.strip()]
+        self._keys = self._discover_keys(env_var)
         self._cooldowns: dict[str, float] = {}  # key -> unix timestamp until which it's skipped
         self._idx = 0
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _discover_keys(env_var: str) -> list[str]:
+        """Collects keys from the base var (comma-separated) AND any
+        numbered sibling vars (GEMINI_API_KEY1, GEMINI_API_KEY2, ...,
+        GEMINI_API_KEY_2, ...), in a stable order, deduped."""
+        pattern = re.compile(rf"^{re.escape(env_var)}(?:_?\d+)?$")
+        found: list[str] = []
+        matching_vars = sorted(
+            (k for k in os.environ if pattern.match(k)),
+            key=lambda k: (k != env_var, k),  # base var first, then numbered ones in name order
+        )
+        for var_name in matching_vars:
+            raw = os.environ.get(var_name, "")
+            for part in raw.replace(";", ",").split(","):
+                part = part.strip()
+                if part and part not in found:
+                    found.append(part)
+        return found
 
     def configured(self) -> bool:
         return len(self._keys) > 0
